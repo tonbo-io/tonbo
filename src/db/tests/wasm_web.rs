@@ -98,26 +98,22 @@ async fn web_s3_roundtrip_wal_and_sstable() {
         .await
         .expect("open sstable reader");
 
-    let mut stream = reader
-        .into_stream(Timestamp::MAX, None, Arc::clone(&exec))
+    let streams = reader
+        .into_streams(Timestamp::MAX, None, Arc::clone(&exec))
         .await
-        .expect("open stream");
+        .expect("open streams");
+    assert!(streams.delete.is_none(), "no deletes expected");
 
     let mut rows = Vec::new();
-    while let Some(batch) = stream.next().await {
+    let mut data = streams.data;
+    while let Some(batch) = data.next().await {
         let batch = batch.expect("stream batch");
-        assert!(batch.delete.is_none(), "no deletes expected");
-        if batch.data.num_rows() == 0 {
-            continue;
-        }
         let ids = batch
-            .data
             .column(0)
             .as_any()
             .downcast_ref::<StringArray>()
             .expect("string ids");
         let values = batch
-            .data
             .column(1)
             .as_any()
             .downcast_ref::<Int32Array>()

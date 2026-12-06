@@ -25,7 +25,7 @@ use fusio::{
     path::{Path, PathPart},
 };
 use fusio_parquet::{reader::AsyncReader, writer::AsyncWriter};
-use futures::stream::{self, BoxStream, StreamExt};
+use futures::stream::{BoxStream, StreamExt};
 use parquet::{
     arrow::{
         ProjectionMask,
@@ -1239,13 +1239,16 @@ impl SsTableReader {
         Ok(Self { descriptor, config })
     }
 
-    /// Stream all rows for the provided ranges/timestamp/predicate (stub).
-    pub(crate) async fn into_stream<E>(
+    /// Stream an SST's data rows and its delete sidecar rows.
+    ///
+    /// The two streams are independent: their batches cover unrelated key
+    /// ranges and lengths, so a consumer advances each on its own.
+    pub(crate) async fn into_streams<E>(
         self,
         _ts: Timestamp,
         predicate: Option<&Expr>,
         executor: E,
-    ) -> Result<BoxStream<'static, Result<SsTableStreamBatch, SsTableError>>, SsTableError>
+    ) -> Result<SsTableStreams, SsTableError>
     where
         E: Executor + Clone + 'static,
     {
@@ -1301,52 +1304,25 @@ impl SsTableReader {
             None
         };
 
-        let schema = self.config.schema().clone();
-        let stream = stream::try_unfold(
-            (data_stream, delete_stream),
-            move |(mut data_stream, mut delete_stream)| {
-                let schema = schema.clone();
-                async move {
-                    // ParquetStream<E> is Unpin, so .next() works directly
-                    let data_batch = data_stream
-                        .next()
-                        .await
-                        .transpose()
-                        .map_err(SsTableError::Parquet)?;
-                    let delete_batch = if let Some(ref mut del_stream) = delete_stream {
-                        del_stream
-                            .next()
-                            .await
-                            .transpose()
-                            .map_err(SsTableError::Parquet)?
-                    } else {
-                        None
-                    };
-
-                    match (data_batch, delete_batch) {
-                        (None, None) => Ok(None),
-                        (Some(data), delete) => {
-                            let next_state = (data_stream, delete_stream);
-                            Ok(Some((SsTableStreamBatch { data, delete }, next_state)))
-                        }
-                        (None, Some(delete)) => {
-                            let empty_data = RecordBatch::new_empty(schema.clone());
-                            let next_state = (data_stream, delete_stream);
-                            Ok(Some((
-                                SsTableStreamBatch {
-                                    data: empty_data,
-                                    delete: Some(delete),
-                                },
-                                next_state,
-                            )))
-                        }
-                    }
-                }
-            },
-        );
-
-        Ok(Box::pin(stream))
+        Ok(SsTableStreams {
+            data: data_stream
+                .map(|batch| batch.map_err(SsTableError::Parquet))
+                .boxed(),
+            delete: delete_stream.map(|stream| {
+                stream
+                    .map(|batch| batch.map_err(SsTableError::Parquet))
+                    .boxed()
+            }),
+        })
     }
+}
+
+/// An SST's data rows and delete sidecar rows, each as its own ordered stream.
+pub(crate) struct SsTableStreams {
+    /// Data batches (user columns plus `_commit_ts`), in key order.
+    pub(crate) data: BoxStream<'static, Result<RecordBatch, SsTableError>>,
+    /// Delete sidecar batches, in key order, when the SST has tombstones.
+    pub(crate) delete: Option<BoxStream<'static, Result<RecordBatch, SsTableError>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1931,13 +1907,14 @@ mod tests {
                 delete: None,
             },
         ]);
-        let out1 = source.next().await.expect("first").expect("batch");
-        let out2 = source.next().await.expect("second").expect("batch");
-        let out3 = source.next().await.expect("third");
+        let out1 = source.next_data().await.expect("first").expect("batch");
+        let out2 = source.next_data().await.expect("second").expect("batch");
+        let out3 = source.next_data().await.expect("third");
 
-        assert_eq!(out1.data.num_rows(), 1);
-        assert_eq!(out2.data.num_rows(), 1);
+        assert_eq!(out1.num_rows(), 1);
+        assert_eq!(out2.num_rows(), 1);
         assert!(out3.is_none());
+        assert!(source.next_delete().await.expect("delete").is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -2106,49 +2083,158 @@ mod tests {
         let reader = SsTableReader::open(config, descriptor.clone())
             .await
             .expect("reader");
-        let mut stream = reader
-            .into_stream(Timestamp::MAX, None, NoopExecutor)
+        let streams = reader
+            .into_streams(Timestamp::MAX, None, NoopExecutor)
             .await
-            .expect("stream");
+            .expect("streams");
         let mut data_keys = Vec::new();
         let mut data_vals = Vec::new();
         let mut delete_keys = Vec::new();
-        while let Some(batch) = stream.next().await {
+        let mut data = streams.data;
+        while let Some(batch) = data.next().await {
             let batch = batch.expect("batch ok");
-            if batch.data.num_rows() > 0 {
-                let ids = batch
-                    .data
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .expect("string ids");
-                let vals = batch
-                    .data
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<Int32Array>()
-                    .expect("int vals");
-                for i in 0..batch.data.num_rows() {
-                    data_keys.push(ids.value(i).to_string());
-                    data_vals.push(vals.value(i));
-                }
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("string ids");
+            let vals = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("int vals");
+            for i in 0..batch.num_rows() {
+                data_keys.push(ids.value(i).to_string());
+                data_vals.push(vals.value(i));
             }
-            if let Some(delete) = batch.delete.as_ref()
-                && delete.num_rows() > 0
-            {
-                let ids = delete
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .expect("string delete ids");
-                for i in 0..delete.num_rows() {
-                    delete_keys.push(ids.value(i).to_string());
-                }
+        }
+        let mut delete = streams.delete.expect("delete sidecar");
+        while let Some(batch) = delete.next().await {
+            let batch = batch.expect("delete batch ok");
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("string delete ids");
+            for i in 0..batch.num_rows() {
+                delete_keys.push(ids.value(i).to_string());
             }
         }
         assert_eq!(data_keys, vec!["k2"]);
         assert_eq!(data_vals, vec![3]);
         assert_eq!(delete_keys, vec!["k1"]);
+    }
+
+    /// Merge one SST built from `rows` and read back its keys: (data, delete).
+    async fn merge_single_input(
+        rows: Vec<(String, i32)>,
+        tombstones: Vec<bool>,
+    ) -> (Vec<String>, Vec<String>) {
+        use arrow_array::StringArray;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("v", DataType::Int32, false),
+        ]));
+        let fs: Arc<dyn DynFs> = Arc::new(LocalFs {});
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let root = Path::from(tempdir.path().to_string_lossy().to_string());
+        let extractor = projection_for_field(Arc::clone(&schema), 0).expect("extractor");
+        let extractor: Arc<dyn KeyProjection> = extractor.into();
+        let config = Arc::new(
+            SsTableConfig::new(Arc::clone(&schema), fs, root).with_key_extractor(extractor),
+        );
+
+        let commits = (1..=rows.len() as u64).collect();
+        let segment = sample_segment(rows, commits, tombstones);
+        let mut builder = SsTableBuilder::new(
+            Arc::clone(&config),
+            SsTableDescriptor::new(SsTableId::new(1), 0),
+        );
+        builder.add_immutable(&segment).expect("stage");
+        let input = builder
+            .finish(NoopExecutor)
+            .await
+            .expect("sst")
+            .descriptor()
+            .clone();
+
+        let target = SsTableDescriptor::new(SsTableId::new(9), 1);
+        let merged = SsTableMerger::new(Arc::clone(&config), vec![input], target)
+            .with_output_id_allocator(Arc::new(AtomicU64::new(10)))
+            .execute(NoopExecutor)
+            .await
+            .expect("merge result");
+
+        let mut data_keys = Vec::new();
+        let mut delete_keys = Vec::new();
+        for table in &merged {
+            let reader = SsTableReader::open(Arc::clone(&config), table.descriptor().clone())
+                .await
+                .expect("reader");
+            let streams = reader
+                .into_streams(Timestamp::MAX, None, NoopExecutor)
+                .await
+                .expect("streams");
+            let mut data = streams.data;
+            while let Some(batch) = data.next().await {
+                let batch = batch.expect("data batch");
+                let ids = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("string ids");
+                data_keys.extend((0..batch.num_rows()).map(|i| ids.value(i).to_string()));
+            }
+            if let Some(mut delete) = streams.delete {
+                while let Some(batch) = delete.next().await {
+                    let batch = batch.expect("delete batch");
+                    let ids = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .expect("string delete ids");
+                    delete_keys.extend((0..batch.num_rows()).map(|i| ids.value(i).to_string()));
+                }
+            }
+        }
+        drop(tempdir);
+        (data_keys, delete_keys)
+    }
+
+    // An input whose data spans several read batches (1024 rows each) and that
+    // also has a tombstone keeps every row through compaction (tonbo#620).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn merger_keeps_every_row_of_a_multi_batch_input_with_deletes() {
+        let mut rows: Vec<(String, i32)> = (0..3000).map(|i| (format!("k{i:05}"), i)).collect();
+        let mut tombstones = vec![false; rows.len()];
+        rows.push(("z".to_string(), 0));
+        tombstones.push(true);
+
+        let (data, delete) = merge_single_input(rows, tombstones).await;
+        let expected: Vec<String> = (0..3000).map(|i| format!("k{i:05}")).collect();
+        assert_eq!(data, expected);
+        assert_eq!(delete, vec!["z".to_string()]);
+    }
+
+    // Tombstones that span several read batches all survive compaction, so a
+    // deleted key cannot come back from an older SST (tonbo#620).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn merger_keeps_every_tombstone_of_a_multi_batch_input() {
+        let mut rows: Vec<(String, i32)> = (0..1500).map(|i| (format!("a{i:05}"), i)).collect();
+        let mut tombstones = vec![false; rows.len()];
+        rows.extend((0..1500).map(|i| (format!("b{i:05}"), 0)));
+        tombstones.extend(std::iter::repeat_n(true, 1500));
+
+        let (data, delete) = merge_single_input(rows, tombstones).await;
+        assert_eq!(
+            data,
+            (0..1500).map(|i| format!("a{i:05}")).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            delete,
+            (0..1500).map(|i| format!("b{i:05}")).collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
