@@ -2218,21 +2218,22 @@ mod tests {
     }
 
     // Tombstones that span several read batches all survive compaction, so a
-    // deleted key cannot come back from an older SST (tonbo#620).
+    // deleted key cannot come back from an older SST (tonbo#620). They sort
+    // before the live rows, so the delete stream outlives its pairing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn merger_keeps_every_tombstone_of_a_multi_batch_input() {
-        let mut rows: Vec<(String, i32)> = (0..1500).map(|i| (format!("a{i:05}"), i)).collect();
-        let mut tombstones = vec![false; rows.len()];
-        rows.extend((0..1500).map(|i| (format!("b{i:05}"), 0)));
-        tombstones.extend(std::iter::repeat_n(true, 1500));
+        let mut rows: Vec<(String, i32)> = (0..1500).map(|i| (format!("a{i:05}"), 0)).collect();
+        let mut tombstones = vec![true; rows.len()];
+        rows.extend((0..1500).map(|i| (format!("b{i:05}"), i)));
+        tombstones.extend(std::iter::repeat_n(false, 1500));
 
         let (data, delete) = merge_single_input(rows, tombstones).await;
         assert_eq!(
-            data,
+            delete,
             (0..1500).map(|i| format!("a{i:05}")).collect::<Vec<_>>()
         );
         assert_eq!(
-            delete,
+            data,
             (0..1500).map(|i| format!("b{i:05}")).collect::<Vec<_>>()
         );
     }
