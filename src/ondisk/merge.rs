@@ -41,10 +41,16 @@ pub struct SsTableStreamBatch {
     pub delete: Option<RecordBatch>,
 }
 
-/// Merge source that streams ordered batches from a single SST.
+type BatchStream = futures::stream::BoxStream<'static, Result<RecordBatch, SsTableError>>;
+
+/// Merge source that streams one SST's data rows and delete rows.
+///
+/// The two streams are independent: an SST's data batches and its delete
+/// sidecar batches cover unrelated key ranges and lengths, so each is
+/// consumed at its own pace.
 pub struct SsTableMergeSource {
-    /// Ordered batches produced by the SST reader.
-    stream: futures::stream::BoxStream<'static, Result<SsTableStreamBatch, SsTableError>>,
+    data: BatchStream,
+    delete: Option<BatchStream>,
 }
 
 impl SsTableMergeSource {
@@ -58,25 +64,43 @@ impl SsTableMergeSource {
         E: Executor + Clone + 'static,
     {
         let reader = SsTableReader::open(config, descriptor).await?;
-        let stream = reader.into_stream(Timestamp::MAX, None, executor).await?;
-        Ok(Self { stream })
+        let streams = reader.into_streams(Timestamp::MAX, None, executor).await?;
+        Ok(Self {
+            data: streams.data,
+            delete: streams.delete,
+        })
     }
 
-    /// Replace the current buffer with pre-fetched batches (useful for tests).
+    /// Build a source from pre-fetched batches (useful for tests). Each
+    /// batch's data rows go to the data stream and its delete rows, if any,
+    /// to the delete stream.
     #[cfg(all(test, feature = "tokio"))]
-    pub(crate) fn with_batches(batches: Vec<SsTableStreamBatch>) -> Self
-    where
-        SsTableStreamBatch: Send,
-    {
-        let stream = stream::iter(batches.into_iter().map(Ok)).boxed();
+    pub(crate) fn with_batches(batches: Vec<SsTableStreamBatch>) -> Self {
+        let mut data = Vec::new();
+        let mut delete = Vec::new();
+        for batch in batches {
+            data.push(Ok(batch.data));
+            if let Some(rows) = batch.delete {
+                delete.push(Ok(rows));
+            }
+        }
         Self {
-            stream: Box::pin(stream),
+            data: stream::iter(data).boxed(),
+            delete: (!delete.is_empty()).then(|| stream::iter(delete).boxed()),
         }
     }
 
-    /// Fetch the next ordered record batch slice for merge consumption.
-    pub async fn next(&mut self) -> Result<Option<SsTableStreamBatch>, SsTableError> {
-        self.stream.next().await.transpose()
+    /// Fetch the next data batch.
+    pub async fn next_data(&mut self) -> Result<Option<RecordBatch>, SsTableError> {
+        self.data.next().await.transpose()
+    }
+
+    /// Fetch the next delete sidecar batch.
+    pub async fn next_delete(&mut self) -> Result<Option<RecordBatch>, SsTableError> {
+        match self.delete.as_mut() {
+            Some(stream) => stream.next().await.transpose(),
+            None => Ok(None),
+        }
     }
 }
 
@@ -136,13 +160,30 @@ impl PartialOrd for HeapEntry {
     }
 }
 
+/// One stream's current batch and the next row in it.
+#[derive(Default)]
+struct Lane {
+    batch: Option<RecordBatch>,
+    row: usize,
+}
+
+impl Lane {
+    /// The current batch, if it still has an unread row.
+    fn current(&self) -> Option<&RecordBatch> {
+        self.batch
+            .as_ref()
+            .filter(|batch| self.row < batch.num_rows())
+    }
+}
+
+/// A merge source's read position: data and delete rows each have their own
+/// lane and advance independently.
 struct SourceCursor {
     source_idx: usize,
     extractor: Arc<dyn KeyProjection>,
     source: SsTableMergeSource,
-    batch: Option<SsTableStreamBatch>,
-    data_idx: usize,
-    delete_idx: usize,
+    data: Lane,
+    delete: Lane,
 }
 
 impl SourceCursor {
@@ -155,134 +196,99 @@ impl SourceCursor {
             source_idx,
             extractor,
             source,
-            batch: None,
-            data_idx: 0,
-            delete_idx: 0,
+            data: Lane::default(),
+            delete: Lane::default(),
         }
     }
 
-    async fn ensure_batch(&mut self) -> Result<(), SsTableError> {
-        if self.batch.is_none() {
-            self.batch = self.source.next().await?;
-            self.data_idx = 0;
-            self.delete_idx = 0;
+    fn lane(&self, kind: RowKind) -> &Lane {
+        match kind {
+            RowKind::Data => &self.data,
+            RowKind::Delete => &self.delete,
         }
-        Ok(())
     }
 
+    fn lane_mut(&mut self, kind: RowKind) -> &mut Lane {
+        match kind {
+            RowKind::Data => &mut self.data,
+            RowKind::Delete => &mut self.delete,
+        }
+    }
+
+    /// Load the kind's next batch with an unread row; false once its stream ends.
+    async fn fill(&mut self, kind: RowKind) -> Result<bool, SsTableError> {
+        while self.lane(kind).current().is_none() {
+            let next = match kind {
+                RowKind::Data => self.source.next_data().await?,
+                RowKind::Delete => self.source.next_delete().await?,
+            };
+            let lane = self.lane_mut(kind);
+            lane.row = 0;
+            lane.batch = next;
+            if lane.batch.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Push the kind's next row onto the heap, skipping rows of `skip_key`.
     async fn enqueue(
         &mut self,
         kind: RowKind,
         heap: &mut BinaryHeap<HeapEntry>,
         skip_key: Option<&KeyOwned>,
     ) -> Result<(), SsTableError> {
-        loop {
-            self.ensure_batch().await?;
-            let Some(batch) = self.batch.as_ref() else {
-                return Ok(());
+        while self.fill(kind).await? {
+            let lane = self.lane(kind);
+            let batch = lane.batch.as_ref().expect("filled lane has a batch");
+            let row_idx = lane.row;
+            let key = match kind {
+                RowKind::Data => extract_key_at(batch, self.extractor.as_ref(), row_idx)?,
+                RowKind::Delete => extract_delete_key_at(batch, self.extractor.as_ref(), row_idx)?,
             };
-
-            match kind {
-                RowKind::Data => {
-                    if batch.data.num_rows() == 0 {
-                        self.data_idx = batch.data.num_rows();
-                        return Ok(());
-                    }
-                    if self.data_idx >= batch.data.num_rows() {
-                        return Ok(());
-                    }
-                    let key = extract_key_at(&batch.data, self.extractor.as_ref(), self.data_idx)?;
-                    if skip_key.is_some_and(|k| k == &key) {
-                        self.advance(kind);
-                        continue;
-                    }
-                    let commit_ts = commit_ts_at(&batch.data, self.data_idx)?;
-                    let seq = sequence_at(&batch.data, self.data_idx)?;
-                    heap.push(HeapEntry {
-                        key,
-                        commit_ts,
-                        seq,
-                        kind,
-                        source_idx: self.source_idx,
-                        row_idx: self.data_idx,
-                    });
-                    return Ok(());
-                }
-                RowKind::Delete => {
-                    let Some(delete_batch) = batch.delete.as_ref() else {
-                        return Ok(());
-                    };
-                    if delete_batch.num_rows() == 0 {
-                        self.delete_idx = delete_batch.num_rows();
-                        return Ok(());
-                    }
-                    if self.delete_idx >= delete_batch.num_rows() {
-                        return Ok(());
-                    }
-                    let key = extract_delete_key_at(
-                        delete_batch,
-                        self.extractor.as_ref(),
-                        self.delete_idx,
-                    )?;
-                    if skip_key.is_some_and(|k| k == &key) {
-                        self.advance(kind);
-                        continue;
-                    }
-                    let commit_ts = commit_ts_at_delete(delete_batch, self.delete_idx)?;
-                    let seq = sequence_at_delete(delete_batch, self.delete_idx)?;
-                    heap.push(HeapEntry {
-                        key,
-                        commit_ts,
-                        seq,
-                        kind,
-                        source_idx: self.source_idx,
-                        row_idx: self.delete_idx,
-                    });
-                    return Ok(());
-                }
+            if skip_key.is_some_and(|k| k == &key) {
+                self.advance(kind);
+                continue;
             }
+            let (commit_ts, seq) = match kind {
+                RowKind::Data => (commit_ts_at(batch, row_idx)?, sequence_at(batch, row_idx)?),
+                RowKind::Delete => (
+                    commit_ts_at_delete(batch, row_idx)?,
+                    sequence_at_delete(batch, row_idx)?,
+                ),
+            };
+            heap.push(HeapEntry {
+                key,
+                commit_ts,
+                seq,
+                kind,
+                source_idx: self.source_idx,
+                row_idx,
+            });
+            break;
         }
+        Ok(())
     }
 
     fn advance(&mut self, kind: RowKind) {
-        match kind {
-            RowKind::Data => self.data_idx += 1,
-            RowKind::Delete => self.delete_idx += 1,
-        }
-
-        if let Some(batch) = &self.batch {
-            let data_done = self.data_idx >= batch.data.num_rows();
-            let delete_done = batch
-                .delete
-                .as_ref()
-                .is_none_or(|d| self.delete_idx >= d.num_rows());
-            if data_done && delete_done {
-                self.batch = None;
-                self.data_idx = 0;
-                self.delete_idx = 0;
-            }
-        }
+        self.lane_mut(kind).row += 1;
     }
 
     fn append_data(&self, row_idx: usize, output: &mut OutputState) -> Result<(), SsTableError> {
-        let Some(batch) = self.batch.as_ref() else {
+        let Some(batch) = self.data.batch.as_ref() else {
             return Ok(());
         };
-        let index = [row_idx as u32];
-        let data = take_record_batch(&batch.data, &index)?;
+        let data = take_record_batch(batch, &[row_idx as u32])?;
         output.push_data(data);
         Ok(())
     }
 
     fn append_delete(&self, row_idx: usize, output: &mut OutputState) -> Result<(), SsTableError> {
-        let Some(batch) = self.batch.as_ref() else {
+        let Some(batch) = self.delete.batch.as_ref() else {
             return Ok(());
         };
-        let Some(delete_batch) = batch.delete.as_ref() else {
-            return Ok(());
-        };
-        let index = [row_idx as u32];
-        let delete = take_record_batch(delete_batch, &index)?;
+        let delete = take_record_batch(batch, &[row_idx as u32])?;
         output.push_delete(delete);
         Ok(())
     }
@@ -689,9 +695,7 @@ impl SsTableMerger {
             let source =
                 SsTableMergeSource::new(Arc::clone(&self.config), descriptor, executor.clone())
                     .await?;
-            let mut cursor = SourceCursor::new(idx, Arc::clone(&extractor), source);
-            cursor.ensure_batch().await?;
-            sources.push(cursor);
+            sources.push(SourceCursor::new(idx, Arc::clone(&extractor), source));
         }
 
         let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::new();

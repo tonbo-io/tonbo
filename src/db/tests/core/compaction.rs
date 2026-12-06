@@ -3099,38 +3099,36 @@ async fn compaction_merges_overlap_heavy_inputs() -> Result<(), Box<dyn std::err
     let mut delete_keys = Vec::new();
     for desc in &outcome.outputs {
         let reader = SsTableReader::open(Arc::clone(&sst_cfg), desc.clone()).await?;
-        let mut stream = reader
-            .into_stream(Timestamp::MAX, None, NoopExecutor)
+        let streams = reader
+            .into_streams(Timestamp::MAX, None, NoopExecutor)
             .await?;
-        while let Some(batch) = stream.next().await {
+        let mut data = streams.data;
+        while let Some(batch) = data.next().await {
             let batch = batch?;
-            if batch.data.num_rows() > 0 {
-                let ids = batch
-                    .data
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<arrow_array::StringArray>()
-                    .expect("string ids");
-                let vals = batch
-                    .data
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<arrow_array::Int32Array>()
-                    .expect("int vals");
-                for i in 0..batch.data.num_rows() {
-                    data_keys.push(ids.value(i).to_string());
-                    data_vals.push(vals.value(i));
-                }
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .expect("string ids");
+            let vals = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow_array::Int32Array>()
+                .expect("int vals");
+            for i in 0..batch.num_rows() {
+                data_keys.push(ids.value(i).to_string());
+                data_vals.push(vals.value(i));
             }
-            if let Some(delete) = batch.delete.as_ref()
-                && delete.num_rows() > 0
-            {
-                let ids = delete
+        }
+        if let Some(mut delete) = streams.delete {
+            while let Some(batch) = delete.next().await {
+                let batch = batch?;
+                let ids = batch
                     .column(0)
                     .as_any()
                     .downcast_ref::<arrow_array::StringArray>()
                     .expect("string delete ids");
-                for i in 0..delete.num_rows() {
+                for i in 0..batch.num_rows() {
                     delete_keys.push(ids.value(i).to_string());
                 }
             }
